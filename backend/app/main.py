@@ -173,7 +173,7 @@ def delete_entry(record_id: str, user: str = Depends(current_user)) -> dict[str,
 
 
 @app.get("/v1/dashboard")
-def dashboard(target_date: date | None = Query(default=None)) -> dict[str, Any]:
+def dashboard(target_date: date | None = Query(default=None), user: str = Depends(current_user)) -> dict[str, Any]:
     d = target_date or date.today()
     with SessionLocal() as db:
         rows = db.scalars(select(Record).where(Record.owner_id == user, Record.record_date == d, Record.deleted.is_(False))).all()
