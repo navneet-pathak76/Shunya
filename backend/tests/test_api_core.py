@@ -78,6 +78,8 @@ def test_owner_isolation():
 def test_requires_identity():
     app.dependency_overrides.clear()
     assert client.get('/v1/entries').status_code == 401
+    assert client.get('/v1/dashboard').status_code == 401
+    assert client.get('/v1/analytics/summary').status_code == 401
     assert client.post('/v1/ai/chat', json={'message': 'hello'}).status_code == 401
 
 def test_premium_fails_closed(monkeypatch):
