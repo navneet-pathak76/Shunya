@@ -9,7 +9,6 @@ import '../../../core/settings/sunya_settings.dart';
 import '../../../core/theme/sunya_theme.dart';
 import '../../../core/widgets/sunya_glass.dart';
 import '../../../core/widgets/sunya_logo.dart';
-import '../../../core/services/subscriptions/sunya_subscription_service.dart';
 import '../../health_connect/presentation/health_connect_page.dart';
 import '../../body/presentation/body_controller.dart';
 import '../../hydration/presentation/hydration_controller.dart';
@@ -28,10 +27,13 @@ class _AiPageState extends ConsumerState<AiPage> {
 
   Future<void> ask() async {
     final q = input.text.trim();
-    if (q.isEmpty) return;
+    if (q.isEmpty || loading) return;
+    final consent = await showDialog<bool>(context: context, builder: (context) => AlertDialog(title: const Text('Share health context?'), content: const Text('Your question and tracked health context will be sent to the selected remote AI provider. Continue only if you agree.'), actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')), FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Continue'))]));
+    if (consent != true || !mounted || loading) return;
     input.clear();
     setState(() { messages.add('You: ' + q); loading = true; });
 
+    try {
     final settings = ref.read(sunyaSettingsProvider);
     final selected = SunyaAiProvider.values.firstWhere(
       (p) => p.name == settings.aiProvider,
@@ -46,11 +48,6 @@ class _AiPageState extends ConsumerState<AiPage> {
       return;
     }
 
-    final aiSettings = ref.read(sunyaAiSettingsProvider);
-    if (aiSettings.provider == SunyaAiProvider.sunya && !aiSettings.premium && !aiSettings.trialActive) {
-      if (mounted) setState(() { messages.add('SUNYA AI is available with a 7-day free trial or subscription. Choose another provider for free access.'); loading = false; });
-      return;
-    }
     final body = ref.read(bodyProvider);
     final hyd = ref.read(hydrationProvider);
     final nut = ref.read(nutritionProvider);
@@ -65,7 +62,7 @@ class _AiPageState extends ConsumerState<AiPage> {
       nutrition: nut,
       sleep: sleep,
       health: health,
-      name: settings.name,
+      name: '',
       goal: settings.goal,
     );
 
@@ -101,9 +98,14 @@ class _AiPageState extends ConsumerState<AiPage> {
       provider: selected.name,
       context: context,
     );
-    final answer = remote ?? ('SUNYA: ' + plan.priority + ' is the current priority. ' + plan.actions.first);
+    final answer = remote ?? 'No remote AI response was received.';
 
-    if (mounted) setState(() { messages.add(answer); loading = false; });
+    if (mounted) setState(() { messages.add(answer); });
+    } catch (e) {
+      if (mounted) setState(() { messages.add('AI unavailable: ' + (e is StateError ? e.message.toString() : 'Could not prepare or send your request.')); });
+    } finally {
+      if (mounted) setState(() { loading = false; });
+    }
   }
 
   Future<void> startTrial() async {
@@ -173,17 +175,7 @@ class _AiPageState extends ConsumerState<AiPage> {
                   SunyaPrimaryButton(
                     label: 'Subscribe ₹99/month',
                     icon: Icons.workspace_premium_outlined,
-                    onPressed: () async {
-                      final service = ref.read(sunyaSubscriptionProvider);
-                      final started = await service.purchaseMonthly();
-                      if (started && mounted) {
-                        final current = ref.read(sunyaSettingsProvider);
-                        await ref.read(sunyaSettingsProvider.notifier).update(
-                          current.copyWith(sunyaPremium: true, aiProvider: SunyaAiProvider.sunya.name),
-                        );
-                        setState(() {});
-                      }
-                    },
+                    onPressed: null,
                   ),
                 ],
               ),
@@ -237,11 +229,8 @@ class _AiPageState extends ConsumerState<AiPage> {
                 selected: selected,
                 label: Text(item.label),
                 avatar: Icon(item == SunyaAiProvider.sunya ? Icons.auto_awesome : Icons.psychology_outlined, size: 17),
-                onSelected: (_) async {
-                  if (locked) {
-                    await startTrial();
-                    return;
-                  }
+                onSelected: loading ? null : (_) async {
+                  if (locked) return;
                   await ref.read(sunyaSettingsProvider.notifier).update(
                     ref.read(sunyaSettingsProvider).copyWith(aiProvider: item.name),
                   );

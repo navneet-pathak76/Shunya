@@ -7,7 +7,9 @@ from datetime import date, datetime, timezone
 from typing import Any
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
+from app.security import current_user, require_sunya_access
+from app.ai.routes import router as ai_router
 from pydantic import BaseModel, Field
 from sqlalchemy import Boolean, Date, DateTime, Integer, String, Text, create_engine, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
@@ -30,7 +32,8 @@ class Base(DeclarativeBase):
 
 
 class Record(Base):
-    __tablename__ = "records"
+    __tablename__ = "records_v2"
+    owner_id: Mapped[str] = mapped_column(String(255), index=True)
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     kind: Mapped[str] = mapped_column(String(40), index=True)
     payload: Mapped[str] = mapped_column(Text, default="{}")
@@ -79,6 +82,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="SUNYA API", version="0.3.0", lifespan=lifespan)
+app.include_router(ai_router)
 
 
 def serialize(row: Record) -> dict[str, Any]:
@@ -93,9 +97,9 @@ def serialize(row: Record) -> dict[str, Any]:
     }
 
 
-def get_row(db: Session, record_id: str) -> Record:
+def get_row(db: Session, record_id: str, user: str) -> Record:
     row = db.get(Record, record_id)
-    if not row or row.deleted:
+    if not row or row.deleted or row.owner_id != user:
         raise HTTPException(404, "Record not found")
     return row
 
@@ -109,7 +113,7 @@ def gemini_client():
 
 
 def gemini_model() -> str:
-    return os.getenv("SUNYA_GEMINI_MODEL", "gemini-3.8-flash")
+    return os.getenv("SUNYA_GEMINI_MODEL", "gemini-2.5-flash")
 
 
 @app.get("/health")
@@ -118,9 +122,9 @@ def health() -> dict[str, str]:
 
 
 @app.post("/v1/entries", status_code=201)
-def create_entry(entry: Entry) -> dict[str, Any]:
+def create_entry(entry: Entry, user: str = Depends(current_user)) -> dict[str, Any]:
     with SessionLocal() as db:
-        row = Record(kind=entry.kind, payload=json.dumps(entry.data), record_date=entry.record_date or date.today())
+        row = Record(owner_id=user, kind=entry.kind, payload=json.dumps(entry.data), record_date=entry.record_date or date.today())
         db.add(row)
         db.commit()
         db.refresh(row)
@@ -128,9 +132,9 @@ def create_entry(entry: Entry) -> dict[str, Any]:
 
 
 @app.get("/v1/entries")
-def list_entries(kind: str | None = None, target_date: date | None = Query(default=None)) -> list[dict[str, Any]]:
+def list_entries(kind: str | None = None, target_date: date | None = Query(default=None), user: str = Depends(current_user)) -> list[dict[str, Any]]:
     with SessionLocal() as db:
-        stmt = select(Record).where(Record.deleted.is_(False)).order_by(Record.record_date.desc(), Record.created_at.desc())
+        stmt = select(Record).where(Record.owner_id == user, Record.deleted.is_(False)).order_by(Record.record_date.desc(), Record.created_at.desc())
         if kind:
             stmt = stmt.where(Record.kind == kind)
         if target_date:
@@ -139,15 +143,15 @@ def list_entries(kind: str | None = None, target_date: date | None = Query(defau
 
 
 @app.get("/v1/entries/{record_id}")
-def read_entry(record_id: str) -> dict[str, Any]:
+def read_entry(record_id: str, user: str = Depends(current_user)) -> dict[str, Any]:
     with SessionLocal() as db:
-        return serialize(get_row(db, record_id))
+        return serialize(get_row(db, record_id, user))
 
 
 @app.patch("/v1/entries/{record_id}")
-def update_entry(record_id: str, patch: Patch) -> dict[str, Any]:
+def update_entry(record_id: str, patch: Patch, user: str = Depends(current_user)) -> dict[str, Any]:
     with SessionLocal() as db:
-        row = get_row(db, record_id)
+        row = get_row(db, record_id, user)
         if patch.data is not None:
             row.payload = json.dumps(patch.data)
         if patch.record_date is not None:
@@ -159,9 +163,9 @@ def update_entry(record_id: str, patch: Patch) -> dict[str, Any]:
 
 
 @app.delete("/v1/entries/{record_id}")
-def delete_entry(record_id: str) -> dict[str, str]:
+def delete_entry(record_id: str, user: str = Depends(current_user)) -> dict[str, str]:
     with SessionLocal() as db:
-        row = get_row(db, record_id)
+        row = get_row(db, record_id, user)
         row.deleted = True
         row.version += 1
         db.commit()
@@ -169,10 +173,10 @@ def delete_entry(record_id: str) -> dict[str, str]:
 
 
 @app.get("/v1/dashboard")
-def dashboard(target_date: date | None = Query(default=None)) -> dict[str, Any]:
+def dashboard(target_date: date | None = Query(default=None), user: str = Depends(current_user)) -> dict[str, Any]:
     d = target_date or date.today()
     with SessionLocal() as db:
-        rows = db.scalars(select(Record).where(Record.record_date == d, Record.deleted.is_(False))).all()
+        rows = db.scalars(select(Record).where(Record.owner_id == user, Record.record_date == d, Record.deleted.is_(False))).all()
     groups: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         groups.setdefault(row.kind, []).append(serialize(row))
@@ -180,11 +184,10 @@ def dashboard(target_date: date | None = Query(default=None)) -> dict[str, Any]:
 
 
 @app.get("/v1/analytics/summary")
-def analytics_summary(days: int = Query(default=7, ge=1, le=365)) -> dict[str, Any]:
+def analytics_summary(days: int = Query(default=7, ge=1, le=365), user: str = Depends(current_user)) -> dict[str, Any]:
     cutoff = date.today().toordinal() - days + 1
     with SessionLocal() as db:
-        rows = db.scalars(select(Record).where(Record.deleted.is_(False))).all()
-    recent = [r for r in rows if r.record_date.toordinal() >= cutoff]
+        recent = db.scalars(select(Record).where(Record.owner_id == user, Record.deleted.is_(False), Record.record_date >= date.fromordinal(cutoff), Record.record_date <= date.today())).all()
     return {
         "days": days,
         "records": len(recent),
@@ -193,22 +196,8 @@ def analytics_summary(days: int = Query(default=7, ge=1, le=365)) -> dict[str, A
     }
 
 
-@app.post("/v1/ai/chat")
-def ai_chat(request: AiChatRequest) -> dict[str, str]:
-    client = gemini_client()
-    context = json.dumps(request.context, separators=(",", ":"), default=str)
-    prompt = (
-        "You are SUNYA, a personal health and lifestyle planning assistant. "
-        "Use the supplied user context. Do not diagnose, prescribe medication, or claim medical certainty. "
-        "Prefer concise actionable guidance and explicitly distinguish estimates from measured data.\n\n"
-        "USER CONTEXT:\n" + context + "\n\nUSER MESSAGE:\n" + request.message
-    )
-    response = client.models.generate_content(model=gemini_model(), contents=prompt)
-    return {"text": response.text or "I could not generate a response."}
-
-
 @app.post("/v1/ai/plan", response_model=AiPlan)
-def ai_plan(request: AiPlanRequest) -> AiPlan:
+def ai_plan(request: AiPlanRequest, user: str = Depends(require_sunya_access)) -> AiPlan:
     client = gemini_client()
     context = json.dumps(request.context, separators=(",", ":"), default=str)
     prompt = (

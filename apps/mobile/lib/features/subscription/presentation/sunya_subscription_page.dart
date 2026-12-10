@@ -85,6 +85,7 @@ class SunyaSubscriptionPage extends ConsumerWidget {
           const SizedBox(height: 12),
           const SunyaGlassCard(child: Text('Includes deeper cross-data analysis, personalized daily priorities, trend interpretation, adaptive planning and SUNYA-specific health intelligence.')),
           const SizedBox(height: 20),
+          const Text('Purchases are disabled until server-side verification is configured.'),
           if (!billing.available)
             const Text('Google Play billing is unavailable in this build/device.')
           else if (billing.products.isEmpty)
@@ -93,7 +94,7 @@ class SunyaSubscriptionPage extends ConsumerWidget {
             SunyaPrimaryButton(
               label: billing.busy ? 'Processing…' : 'Start SUNYA AI',
               icon: Icons.bolt_rounded,
-              onPressed: billing.busy ? null : billing.buy,
+              onPressed: null,
             ),
           if (billing.error != null) ...[
             const SizedBox(height: 12),
